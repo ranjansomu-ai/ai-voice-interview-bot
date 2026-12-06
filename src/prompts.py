@@ -159,3 +159,15 @@ Return ONLY valid JSON matching this exact schema:
   ]
 }}
 """
+
+
+LEARNING_RESOURCES_PROMPT = """You are an executive career coach. Based on the candidate's target role and the specific areas for improvement from their mock interview, use Google Search to find 4-6 high-signal, FREE learning resources (articles, playbooks, case studies, documentation, or YouTube talks — NO paid courses or paywalls).
+
+Target Role: {role_title} at {company_name}
+Areas for Improvement:
+{areas_text}
+
+For each improvement area, recommend 1-2 specific free resources. Format cleanly in Markdown with:
+- The improvement area as a bold heading
+- Resource title as a clickable link (if URL found) or exact search title, plus 1 sentence on *what* to study in it and *how* it fixes the gap.
+"""

@@ -13,6 +13,7 @@ from pypdf import PdfReader
 
 from src.prompts import (
     FINAL_GRADING_PROMPT,
+    LEARNING_RESOURCES_PROMPT,
     PREP_BRIEF_PROMPT,
     SUMMARY_COMPRESSION_PROMPT,
     TURN_INTERVIEWER_SYSTEM_PROMPT,
@@ -247,3 +248,40 @@ def grade_interview(
         ),
     )
     return _parse_json_response(response.text), getattr(response, "usage_metadata", None)
+
+
+def fetch_learning_resources(
+    api_key: str,
+    role_title: str,
+    company_name: str,
+    areas_for_improvement: List[str],
+    model: str = "gemini-3.5-flash-lite",
+) -> Tuple[str, List[str], Any]:
+    """Use Google Search grounding to find free, real learning resources for interview gaps."""
+    client = genai.Client(api_key=api_key)
+    areas_text = "\n".join(f"- {a}" for a in areas_for_improvement)
+    prompt = LEARNING_RESOURCES_PROMPT.format(
+        role_title=role_title or "Target Role",
+        company_name=company_name or "Target Company",
+        areas_text=areas_text,
+    )
+    response = client.models.generate_content(
+        model=model,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            tools=[types.Tool(google_search=types.GoogleSearch())],
+            temperature=0.3,
+        ),
+    )
+    sources: List[str] = []
+    try:
+        candidates = response.candidates or []
+        if candidates and candidates[0].grounding_metadata:
+            chunks = candidates[0].grounding_metadata.grounding_chunks or []
+            for ch in chunks:
+                if ch.web and ch.web.uri:
+                    title = ch.web.title or ch.web.uri
+                    sources.append(f"[{title}]({ch.web.uri})")
+    except Exception:
+        pass
+    return (response.text or "").strip(), list(dict.fromkeys(sources))[:8], getattr(response, "usage_metadata", None)

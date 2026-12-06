@@ -8,6 +8,7 @@ from src.cost_tracker import CostTracker
 from src.interview_engine import (
     compress_history_if_needed,
     extract_resume_text,
+    fetch_learning_resources,
     generate_prep_brief,
     grade_interview,
     run_interview_turn,
@@ -47,6 +48,7 @@ def _init_state():
         "current_audio": None,
         "adaptive_state": {"topic": "Opening", "depth": "surface", "count": 0},
         "scorecard": None,
+        "learning_resources": None,
         "cost_tracker": CostTracker(),
     }
     for k, v in defaults.items():
@@ -62,6 +64,7 @@ def _reset_interview():
         "interview_complete",
         "current_audio",
         "scorecard",
+        "learning_resources",
     ]:
         st.session_state[k] = (
             []
@@ -118,17 +121,30 @@ def _scorecard_to_markdown(scorecard: dict, brief: dict, cost_summary: dict, is_
 
 
 def _finalize_and_save(sb_client, mode_label: str, transcript: str, grader_model: str):
-    brief = st.session_state["brief"]
-    scorecard, usage = grade_interview(
-        api_key=api_key,
-        brief=brief,
-        job_description=st.session_state["jd"],
-        additional_details=st.session_state["additional_details"],
-        resume_text=st.session_state["resume_text"],
-        transcript_text=transcript,
-        grader_model=grader_model,
-    )
-    st.session_state["cost_tracker"].add_event("Final Grader", grader_model, usage)
+    brief = st.session_state["brief"] or {"company_name": "Target Company", "company_context": "", "evaluation_categories": []}
+    used_model = grader_model
+    try:
+        scorecard, usage = grade_interview(
+            api_key=api_key,
+            brief=brief,
+            job_description=st.session_state["jd"],
+            additional_details=st.session_state["additional_details"],
+            resume_text=st.session_state["resume_text"],
+            transcript_text=transcript,
+            grader_model=grader_model,
+        )
+    except Exception:
+        used_model = "gemini-3.5-flash-lite"
+        scorecard, usage = grade_interview(
+            api_key=api_key,
+            brief=brief,
+            job_description=st.session_state["jd"],
+            additional_details=st.session_state["additional_details"],
+            resume_text=st.session_state["resume_text"],
+            transcript_text=transcript,
+            grader_model=used_model,
+        )
+    st.session_state["cost_tracker"].add_event("Final Grader", used_model, usage)
     st.session_state["scorecard"] = scorecard
     st.session_state["interview_complete"] = True
 
@@ -500,6 +516,20 @@ with tab_score:
 
     if not sc:
         st.info("Finish an interview and click **End & Grade** to see your `/10` scorecard and exact session cost.")
+        with st.expander("📋 Have a saved transcript? Paste it here to grade"):
+            pasted_tx = st.text_area("Paste interview transcript", height=180, key="pasted_tx_tab3")
+            if st.button("Grade Pasted Transcript", type="primary"):
+                if not api_key:
+                    st.error("Enter your Google AI Studio API Key in the sidebar.")
+                elif not pasted_tx.strip():
+                    st.warning("Paste your transcript above first.")
+                else:
+                    with st.spinner(f"Grading transcript with {grader_model}..."):
+                        try:
+                            _finalize_and_save(sb_client, "pasted_transcript", pasted_tx, grader_model)
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Grading failed: {exc}")
     else:
         col_a, col_b = st.columns([1, 2])
         with col_a:
@@ -554,6 +584,33 @@ with tab_score:
                     st.markdown(f"**Your answer:** {qa.get('candidate_answer')}")
                     st.markdown(f"**What was missing:** {qa.get('what_was_missing')}")
                     st.markdown(f"**Stronger spoken version:** {qa.get('stronger_version')}")
+
+        st.divider()
+        st.subheader("📚 Free Learning Resources for Your Gaps")
+        if st.button("🔍 Find Free Learning Resources", use_container_width=True):
+            if not api_key:
+                st.error("Enter your Google AI Studio API Key in the sidebar.")
+            else:
+                with st.spinner("Searching for free articles, guides & talks..."):
+                    try:
+                        b = st.session_state["brief"] or {}
+                        res_md, res_sources, res_usage = fetch_learning_resources(
+                            api_key=api_key,
+                            role_title=b.get("role_title", "Target Role"),
+                            company_name=b.get("company_name", "Target Company"),
+                            areas_for_improvement=sc.get("areas_for_improvement", []),
+                        )
+                        st.session_state["cost_tracker"].add_event("Learning Resources", "gemini-3.5-flash-lite", res_usage)
+                        st.session_state["learning_resources"] = {"markdown": res_md, "sources": res_sources}
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Could not fetch learning resources: {exc}")
+
+        if st.session_state.get("learning_resources"):
+            lr = st.session_state["learning_resources"]
+            st.markdown(lr.get("markdown", ""))
+            if lr.get("sources"):
+                st.markdown("**Verified Free Links:** " + " · ".join(lr["sources"]))
 
         md_report = _scorecard_to_markdown(sc, st.session_state["brief"] or {}, cost_summary, is_free_tier)
         st.download_button(
