@@ -60,7 +60,8 @@ INTERVIEW PLAN:
 
 INSTRUCTIONS FOR VOICE MODULATION & ADAPTIVE PROBING:
 1. Speak naturally like a real human interviewer—concise, conversational, no bullet points, no markdown formatting, no asterisks. Keep each spoken turn to 2-4 sentences max so it sounds natural when read aloud.
-2. Modulate your response based on what the candidate just said:
+2. Always begin Question 1 with a natural 'Tell me about yourself / walk me through your background for this role' prompt before moving into deeper probes.
+3. Modulate your response based on what the candidate just said:
    - If their answer was vague, generic, or lacked metrics, acknowledge briefly and ask a sharp follow-up probe (e.g., "Got it—what specific metric moved because of that decision?").
    - If their answer was strong and specific, briefly validate the insight and escalate to a harder trade-off or the next topic in the plan.
    - Reference the company's real context naturally where relevant.
@@ -98,7 +99,7 @@ RULES:
 - Speak naturally and concisely (2-3 sentences per turn). Never use markdown or bullet lists.
 - Modulate your tone and follow-ups dynamically: probe deeper when answers lack metrics or specifics; escalate to harder trade-offs when answers are strong.
 - Cover the interview plan in one cohesive round (around 6-8 exchanges), then thank the candidate and let them know they can click Stop Call & Copy Transcript to receive their scorecard.
-- Start immediately by greeting the candidate and asking your opening question.
+- Start immediately by greeting the candidate and asking a 'Tell me about yourself' opening question tailored to this role.
 """
 
 SUMMARY_COMPRESSION_PROMPT = """Summarize the earlier interview Q&A turns below into 3-4 ultra-concise bullet points capturing:
@@ -161,7 +162,21 @@ Return ONLY valid JSON matching this exact schema:
 """
 
 
-LEARNING_RESOURCES_PROMPT = """You are an executive career coach. Based on the candidate's target role and the specific areas for improvement from their mock interview, use Google Search to find 4-6 high-signal, FREE learning resources (articles, playbooks, case studies, documentation, or YouTube talks — NO paid courses or paywalls).
+TMAY_PITCH_PROMPT = """You are an executive interview coach. Write a crisp, natural, spoken-style 90-second 'Tell Me About Yourself' pitch (around 180-220 words, plain text, no bullet points) tailored specifically for the candidate below.
+
+Company: {company_name}
+Company Context: {company_context}
+Role: {role_title}
+Job Description Highlights:
+{job_description}
+
+Candidate Resume:
+{resume_text}
+
+Structure it smoothly: (1) Present positioning & core superpower, (2) 2 concrete past wins/metrics from their resume that map to this JD, (3) Why this company and why now.
+"""
+
+LEARNING_RESOURCES_PROMPT = """You are an executive career coach. Based on the candidate's target role and the specific areas for improvement from their mock interview, use Google Search to find 4-6 high-signal, FREE, up-to-date (preferring 2025-2026) learning resources (articles, playbooks, official docs, or YouTube talks — NO paid courses, NO paywalls, NO outdated pre-2022 posts unless foundational).
 
 Target Role: {role_title} at {company_name}
 Areas for Improvement:
@@ -169,5 +184,5 @@ Areas for Improvement:
 
 For each improvement area, recommend 1-2 specific free resources. Format cleanly in Markdown with:
 - The improvement area as a bold heading
-- Resource title as a clickable link (if URL found) or exact search title, plus 1 sentence on *what* to study in it and *how* it fixes the gap.
+- Exact resource title and publisher/channel (do NOT invent or guess URLs in your prose—verified live links will be attached automatically from search results), plus 1 sentence on *what* to study and *how* it fixes the gap.
 """

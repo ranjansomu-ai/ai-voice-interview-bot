@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import re
+import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 import edge_tts
@@ -15,6 +16,7 @@ from src.prompts import (
     FINAL_GRADING_PROMPT,
     LEARNING_RESOURCES_PROMPT,
     PREP_BRIEF_PROMPT,
+    TMAY_PITCH_PROMPT,
     SUMMARY_COMPRESSION_PROMPT,
     TURN_INTERVIEWER_SYSTEM_PROMPT,
 )
@@ -250,6 +252,46 @@ def grade_interview(
     return _parse_json_response(response.text), getattr(response, "usage_metadata", None)
 
 
+def _verify_and_resolve_url(url: str) -> Optional[str]:
+    """Verify URL returns HTTP < 400 and resolve redirects."""
+    if not url or not url.startswith("http"):
+        return None
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; InterviewPrepBot/1.0)"}
+    for method in ("HEAD", "GET"):
+        try:
+            req = urllib.request.Request(url, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                if resp.status < 400:
+                    return resp.geturl()
+        except Exception:
+            continue
+    return None
+
+
+def generate_tmay_pitch(
+    api_key: str,
+    brief: Dict[str, Any],
+    job_description: str,
+    resume_text: str,
+    model: str = "gemini-3.5-flash-lite",
+) -> Tuple[str, Any]:
+    """Generate a tailored 90-second 'Tell Me About Yourself' spoken pitch."""
+    client = genai.Client(api_key=api_key)
+    prompt = TMAY_PITCH_PROMPT.format(
+        company_name=brief.get("company_name", "Target Company"),
+        company_context=brief.get("company_context", ""),
+        role_title=brief.get("role_title", "Target Role"),
+        job_description=job_description[:2500].strip(),
+        resume_text=resume_text[:3000].strip() or "Not provided",
+    )
+    response = client.models.generate_content(
+        model=model,
+        contents=prompt,
+        config=types.GenerateContentConfig(temperature=0.4),
+    )
+    return (response.text or "").strip(), getattr(response, "usage_metadata", None)
+
+
 def fetch_learning_resources(
     api_key: str,
     role_title: str,
@@ -257,7 +299,7 @@ def fetch_learning_resources(
     areas_for_improvement: List[str],
     model: str = "gemini-3.5-flash-lite",
 ) -> Tuple[str, List[str], Any]:
-    """Use Google Search grounding to find free, real learning resources for interview gaps."""
+    """Use Google Search grounding + live HTTP verification to return working, current free resources."""
     client = genai.Client(api_key=api_key)
     areas_text = "\n".join(f"- {a}" for a in areas_for_improvement)
     prompt = LEARNING_RESOURCES_PROMPT.format(
@@ -273,15 +315,19 @@ def fetch_learning_resources(
             temperature=0.3,
         ),
     )
-    sources: List[str] = []
+    verified_sources: List[str] = []
+    seen_urls = set()
     try:
         candidates = response.candidates or []
         if candidates and candidates[0].grounding_metadata:
             chunks = candidates[0].grounding_metadata.grounding_chunks or []
             for ch in chunks:
                 if ch.web and ch.web.uri:
-                    title = ch.web.title or ch.web.uri
-                    sources.append(f"[{title}]({ch.web.uri})")
+                    resolved = _verify_and_resolve_url(ch.web.uri)
+                    if resolved and resolved not in seen_urls:
+                        seen_urls.add(resolved)
+                        title = (ch.web.title or resolved).replace("[", "").replace("]", "")
+                        verified_sources.append(f"[{title}]({resolved})")
     except Exception:
         pass
-    return (response.text or "").strip(), list(dict.fromkeys(sources))[:8], getattr(response, "usage_metadata", None)
+    return (response.text or "").strip(), verified_sources[:8], getattr(response, "usage_metadata", None)

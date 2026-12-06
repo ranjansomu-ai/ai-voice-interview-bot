@@ -9,6 +9,7 @@ from src.interview_engine import (
     compress_history_if_needed,
     extract_resume_text,
     fetch_learning_resources,
+    generate_tmay_pitch,
     generate_prep_brief,
     grade_interview,
     run_interview_turn,
@@ -17,9 +18,11 @@ from src.interview_engine import (
 from src.live_voice import build_live_voice_html
 from src.prompts import LIVE_SYSTEM_PROMPT_TEMPLATE
 from src.storage import (
+    activate_role,
     archive_active_roles,
     fetch_qa_bank,
     find_similar_past_answers,
+    get_role_sessions,
     get_supabase_client,
     list_roles,
     save_completed_session,
@@ -49,6 +52,10 @@ def _init_state():
         "adaptive_state": {"topic": "Opening", "depth": "surface", "count": 0},
         "scorecard": None,
         "learning_resources": None,
+        "tmay_pitch": "",
+        "tmay_audio": None,
+        "prior_weak_spots": [],
+        "role_progression": [],
         "cost_tracker": CostTracker(),
     }
     for k, v in defaults.items():
@@ -85,6 +92,10 @@ def _reset_role(sb_client):
     st.session_state["grounding_sources"] = []
     st.session_state["jd"] = ""
     st.session_state["additional_details"] = ""
+    st.session_state["tmay_pitch"] = ""
+    st.session_state["tmay_audio"] = None
+    st.session_state["prior_weak_spots"] = []
+    st.session_state["role_progression"] = []
     st.session_state["cost_tracker"] = CostTracker()
     _reset_interview()
 
@@ -120,6 +131,35 @@ def _scorecard_to_markdown(scorecard: dict, brief: dict, cost_summary: dict, is_
     return "\n".join(lines)
 
 
+
+def _load_saved_role(sb_client, role_id: str):
+    role = activate_role(sb_client, role_id)
+    if not role:
+        return
+    st.session_state["role_id"] = role["id"]
+    st.session_state["jd"] = role.get("job_description") or ""
+    st.session_state["brief"] = role.get("brief_json") or {}
+    st.session_state["grounding_sources"] = []
+    st.session_state["tmay_pitch"] = ""
+    st.session_state["tmay_audio"] = None
+    sessions = get_role_sessions(sb_client, role["id"])
+    st.session_state["role_progression"] = [
+        {
+            "attempt": idx + 1,
+            "score": s.get("overall_score"),
+            "signal": s.get("hiring_signal"),
+            "date": (s.get("created_at") or "")[:10],
+        }
+        for idx, s in enumerate(sessions)
+    ]
+    if sessions:
+        last_sc = sessions[-1].get("scorecard_json") or {}
+        st.session_state["prior_weak_spots"] = last_sc.get("areas_for_improvement", [])
+    else:
+        st.session_state["prior_weak_spots"] = []
+    st.session_state["cost_tracker"] = CostTracker()
+    _reset_interview()
+
 def _finalize_and_save(sb_client, mode_label: str, transcript: str, grader_model: str):
     brief = st.session_state["brief"] or {"company_name": "Target Company", "company_context": "", "evaluation_categories": []}
     used_model = grader_model
@@ -128,7 +168,7 @@ def _finalize_and_save(sb_client, mode_label: str, transcript: str, grader_model
             api_key=api_key,
             brief=brief,
             job_description=st.session_state["jd"],
-            additional_details=st.session_state["additional_details"],
+            additional_details=(st.session_state["additional_details"] + ("\nPRIOR INTERVIEW WEAK SPOTS TO RE-TEST: " + "; ".join(st.session_state["prior_weak_spots"]) if st.session_state.get("prior_weak_spots") else "")),
             resume_text=st.session_state["resume_text"],
             transcript_text=transcript,
             grader_model=grader_model,
@@ -139,7 +179,7 @@ def _finalize_and_save(sb_client, mode_label: str, transcript: str, grader_model
             api_key=api_key,
             brief=brief,
             job_description=st.session_state["jd"],
-            additional_details=st.session_state["additional_details"],
+            additional_details=(st.session_state["additional_details"] + ("\nPRIOR INTERVIEW WEAK SPOTS TO RE-TEST: " + "; ".join(st.session_state["prior_weak_spots"]) if st.session_state.get("prior_weak_spots") else "")),
             resume_text=st.session_state["resume_text"],
             transcript_text=transcript,
             grader_model=used_model,
@@ -255,6 +295,22 @@ tab_setup, tab_interview, tab_score, tab_bank = st.tabs(
 
 # --- TAB 1: SETUP ---
 with tab_setup:
+    if sb_client:
+        try:
+            saved_roles = list_roles(sb_client)
+            if saved_roles:
+                with st.expander("🔄 Resume an Earlier Role for Re-Prep (Zero Cost)", expanded=False):
+                    role_map = {
+                        f"{r.get('role_title')} @ {r.get('company_name')} [{'Active' if r.get('is_active') else 'Archived'} | {(r.get('created_at') or '')[:10]}]": r["id"]
+                        for r in saved_roles
+                    }
+                    chosen_role_label = st.selectbox("Select saved role", list(role_map.keys()), key="resume_role_select")
+                    if st.button("Load Saved Role & Weak-Spot Focus", use_container_width=True):
+                        _load_saved_role(sb_client, role_map[chosen_role_label])
+                        st.success("Loaded saved role, JD, and prior weak spots! Review below or jump straight to Tab 2.")
+                        st.rerun()
+        except Exception as exc:
+            st.caption(f"Saved roles unavailable: {exc}")
     col1, col2 = st.columns(2)
     with col1:
         company_name = st.text_input(
@@ -345,6 +401,41 @@ with tab_setup:
             for pr in brief.get("resume_probes", []):
                 st.markdown(f"- *Probe:* {pr}")
 
+        if st.session_state.get("role_progression"):
+            prog = " → ".join(
+                f"Attempt {p['attempt']}: **{p['score']}/10** ({p['signal']})"
+                for p in st.session_state["role_progression"]
+            )
+            st.info(f"📈 **Score Progression for this Role:** {prog}")
+        if st.session_state.get("prior_weak_spots"):
+            st.warning(
+                "**Targeted Re-Prep Active:** The interviewer will probe your previous gaps:\n"
+                + "\n".join(f"- {w}" for w in st.session_state["prior_weak_spots"])
+            )
+
+        st.divider()
+        st.subheader("🎤 'Tell Me About Yourself' (90-Second Pitch Prep)")
+        if st.button("✨ Generate Tailored 'Tell Me About Yourself' Pitch"):
+            if not api_key:
+                st.error("Enter your Google AI Studio API Key in the sidebar.")
+            else:
+                with st.spinner("Crafting your 90-second pitch..."):
+                    pitch, p_usage = generate_tmay_pitch(
+                        api_key=api_key,
+                        brief=brief,
+                        job_description=st.session_state["jd"],
+                        resume_text=st.session_state["resume_text"],
+                    )
+                    st.session_state["cost_tracker"].add_event("TMAY Pitch", "gemini-3.5-flash-lite", p_usage)
+                    st.session_state["tmay_pitch"] = pitch
+                    if voice_mode.startswith("Turn-Based"):
+                        st.session_state["tmay_audio"] = synthesize_speech_bytes(pitch, tts_voice)
+                    st.rerun()
+        if st.session_state.get("tmay_pitch"):
+            st.text_area("Sample Spoken Pitch (edit or practice aloud):", value=st.session_state["tmay_pitch"], height=140)
+            if st.session_state.get("tmay_audio"):
+                st.audio(st.session_state["tmay_audio"], format="audio/mp3")
+
 # --- TAB 2: VOICE INTERVIEW ---
 with tab_interview:
     if not st.session_state["brief"]:
@@ -366,7 +457,7 @@ with tab_interview:
                         api_key=api_key,
                         brief=brief,
                         job_description=st.session_state["jd"],
-                        additional_details=st.session_state["additional_details"],
+                        additional_details=(st.session_state["additional_details"] + ("\nPRIOR INTERVIEW WEAK SPOTS TO RE-TEST: " + "; ".join(st.session_state["prior_weak_spots"]) if st.session_state.get("prior_weak_spots") else "")),
                         resume_text=st.session_state["resume_text"],
                         recent_turns=[],
                         compressed_summary="",
@@ -432,7 +523,7 @@ with tab_interview:
                                     api_key=api_key,
                                     brief=brief,
                                     job_description=st.session_state["jd"],
-                                    additional_details=st.session_state["additional_details"],
+                                    additional_details=(st.session_state["additional_details"] + ("\nPRIOR INTERVIEW WEAK SPOTS TO RE-TEST: " + "; ".join(st.session_state["prior_weak_spots"]) if st.session_state.get("prior_weak_spots") else "")),
                                     resume_text=st.session_state["resume_text"],
                                     recent_turns=recent,
                                     compressed_summary=summary,

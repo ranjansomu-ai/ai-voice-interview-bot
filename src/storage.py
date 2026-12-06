@@ -170,3 +170,27 @@ def find_similar_past_answers(
 
     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
     return [item[2] for item in scored[:limit]]
+
+
+def activate_role(client: Client, role_id: str) -> Optional[Dict[str, Any]]:
+    """Archive other roles, reactivate the selected role, and return its full record."""
+    archive_active_roles(client)
+    res = (
+        client.table("interview_roles")
+        .update({"is_active": True})
+        .eq("id", role_id)
+        .execute()
+    )
+    return res.data[0] if res.data else None
+
+
+def get_role_sessions(client: Client, role_id: str) -> List[Dict[str, Any]]:
+    """Fetch all completed interview sessions for a role in chronological order."""
+    res = (
+        client.table("interview_sessions")
+        .select("*")
+        .eq("role_id", role_id)
+        .order("created_at", desc=False)
+        .execute()
+    )
+    return res.data or []
