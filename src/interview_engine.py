@@ -62,7 +62,7 @@ def generate_prep_brief(
     additional_details: str,
     resume_text: str,
     model: str = "gemini-2.5-flash",
-) -> Tuple[Dict[str, Any], List[str]]:
+) -> Tuple[Dict[str, Any], List[str], Any]:
     """Run Pass 1: Web-grounded company research + interviewer persona & rubric."""
     client = genai.Client(api_key=api_key)
     prompt = PREP_BRIEF_PROMPT.format(
@@ -94,7 +94,7 @@ def generate_prep_brief(
         pass
 
     brief = _parse_json_response(response.text)
-    return brief, list(dict.fromkeys(sources))[:6]
+    return brief, list(dict.fromkeys(sources))[:6], getattr(response, "usage_metadata", None)
 
 
 def compress_history_if_needed(
@@ -102,10 +102,10 @@ def compress_history_if_needed(
     turns: List[Dict[str, str]],
     existing_summary: str,
     model: str = "gemini-2.5-flash-lite",
-) -> Tuple[List[Dict[str, str]], str]:
+) -> Tuple[List[Dict[str, str]], str, Any]:
     """Sliding context window: summarize turns older than the most recent 4 exchanges."""
     if len(turns) <= 8:
-        return turns, existing_summary
+        return turns, existing_summary, None
 
     to_compress = turns[:-6]
     recent = turns[-6:]
@@ -121,7 +121,7 @@ def compress_history_if_needed(
         contents=SUMMARY_COMPRESSION_PROMPT.format(earlier_turns=formatted),
         config=types.GenerateContentConfig(temperature=0.2),
     )
-    return recent, (resp.text or "").strip()
+    return recent, (resp.text or "").strip(), getattr(resp, "usage_metadata", None)
 
 
 def run_interview_turn(
@@ -137,7 +137,7 @@ def run_interview_turn(
     user_text: Optional[str] = None,
     is_opening: bool = False,
     model: str = "gemini-2.5-flash",
-) -> Dict[str, Any]:
+) -> Tuple[Dict[str, Any], Any]:
     """Run one adaptive interviewer turn (accepts native audio bytes or text)."""
     client = genai.Client(api_key=api_key)
     categories_text, probes_text, plan_text = _format_brief_fields(brief)
@@ -186,7 +186,7 @@ def run_interview_turn(
             temperature=0.5,
         ),
     )
-    return _parse_json_response(response.text)
+    return _parse_json_response(response.text), getattr(response, "usage_metadata", None)
 
 
 async def _edge_tts_async(text: str, voice: str) -> bytes:
@@ -223,8 +223,8 @@ def grade_interview(
     resume_text: str,
     transcript_text: str,
     grader_model: str = "gemini-2.5-pro",
-) -> Dict[str, Any]:
-    """Run Pass 2: Final /10 overall and category-wise evaluation."""
+) -> Tuple[Dict[str, Any], Any]:
+    """Run Pass 2: Final /10 overall, category-wise, and per-Q&A evaluation."""
     client = genai.Client(api_key=api_key)
     categories_text, _, _ = _format_brief_fields(brief)
 
@@ -246,4 +246,4 @@ def grade_interview(
             temperature=0.2,
         ),
     )
-    return _parse_json_response(response.text)
+    return _parse_json_response(response.text), getattr(response, "usage_metadata", None)

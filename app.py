@@ -1,8 +1,10 @@
-"""Streamlit AI Voice Interview Prep Bot."""
+"""Streamlit AI Voice Interview Prep Bot with Cost Tracking & Supabase Answer Bank."""
 
+import re
 import streamlit as st
 import streamlit.components.v1 as components
 
+from src.cost_tracker import CostTracker
 from src.interview_engine import (
     compress_history_if_needed,
     extract_resume_text,
@@ -13,6 +15,15 @@ from src.interview_engine import (
 )
 from src.live_voice import build_live_voice_html
 from src.prompts import LIVE_SYSTEM_PROMPT_TEMPLATE
+from src.storage import (
+    archive_active_roles,
+    fetch_qa_bank,
+    find_similar_past_answers,
+    get_supabase_client,
+    list_roles,
+    save_completed_session,
+    upsert_active_role,
+)
 
 st.set_page_config(
     page_title="AI Voice Interview Prep Bot",
@@ -24,6 +35,7 @@ st.set_page_config(
 def _init_state():
     defaults = {
         "brief": None,
+        "role_id": None,
         "grounding_sources": [],
         "jd": "",
         "additional_details": "",
@@ -35,6 +47,7 @@ def _init_state():
         "current_audio": None,
         "adaptive_state": {"topic": "Opening", "depth": "surface", "count": 0},
         "scorecard": None,
+        "cost_tracker": CostTracker(),
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -50,15 +63,37 @@ def _reset_interview():
         "current_audio",
         "scorecard",
     ]:
-        st.session_state[k] = [] if k == "turns" else ("" if k == "compressed_summary" else False if "interview" in k else None)
+        st.session_state[k] = (
+            []
+            if k == "turns"
+            else ("" if k == "compressed_summary" else False if "interview" in k else None)
+        )
     st.session_state["adaptive_state"] = {"topic": "Opening", "depth": "surface", "count": 0}
 
 
-def _scorecard_to_markdown(scorecard: dict, brief: dict) -> str:
+def _reset_role(sb_client):
+    if sb_client:
+        try:
+            archive_active_roles(sb_client)
+        except Exception as exc:
+            st.warning(f"Could not archive role in Supabase: {exc}")
+    st.session_state["brief"] = None
+    st.session_state["role_id"] = None
+    st.session_state["grounding_sources"] = []
+    st.session_state["jd"] = ""
+    st.session_state["additional_details"] = ""
+    st.session_state["cost_tracker"] = CostTracker()
+    _reset_interview()
+
+
+def _scorecard_to_markdown(scorecard: dict, brief: dict, cost_summary: dict, is_free_tier: bool) -> str:
+    total_usd = cost_summary.get("total_usd", 0.0)
+    billed = 0.0 if is_free_tier else total_usd
     lines = [
         f"# Interview Scorecard — {brief.get('company_name', 'Target Company')}",
         f"**Overall Score:** {scorecard.get('overall_score', 'N/A')} / 10",
         f"**Hiring Signal:** {scorecard.get('hiring_signal', 'N/A')}",
+        f"**Session Cost:** Actual Billed `${billed:.4f}` | Pay-as-you-go Equivalent `${total_usd:.4f}`",
         "",
         "## Executive Summary",
         scorecard.get("executive_summary", ""),
@@ -73,12 +108,41 @@ def _scorecard_to_markdown(scorecard: dict, brief: dict) -> str:
     lines.append("\n## Areas for Improvement")
     for a in scorecard.get("areas_for_improvement", []):
         lines.append(f"- {a}")
-    lines.append("\n## Rewritten Stronger Answers")
-    for r in scorecard.get("rewritten_answers", []):
-        lines.append(f"### Q: {r.get('question')}")
-        lines.append(f"- **What was missing:** {r.get('what_was_missing')}")
-        lines.append(f"- **Stronger version:** {r.get('stronger_version')}\n")
+    lines.append("\n## Q&A Breakdown & Stronger Answers")
+    for qa in scorecard.get("qa_evaluations", []):
+        lines.append(f"### [{qa.get('topic', 'Topic')}] {qa.get('question')} ({qa.get('score')}/10)")
+        lines.append(f"- **Your answer:** {qa.get('candidate_answer')}")
+        lines.append(f"- **What was missing:** {qa.get('what_was_missing')}")
+        lines.append(f"- **Stronger version:** {qa.get('stronger_version')}\n")
     return "\n".join(lines)
+
+
+def _finalize_and_save(sb_client, mode_label: str, transcript: str, grader_model: str):
+    brief = st.session_state["brief"]
+    scorecard, usage = grade_interview(
+        api_key=api_key,
+        brief=brief,
+        job_description=st.session_state["jd"],
+        additional_details=st.session_state["additional_details"],
+        resume_text=st.session_state["resume_text"],
+        transcript_text=transcript,
+        grader_model=grader_model,
+    )
+    st.session_state["cost_tracker"].add_event("Final Grader", grader_model, usage)
+    st.session_state["scorecard"] = scorecard
+    st.session_state["interview_complete"] = True
+
+    if sb_client and st.session_state.get("role_id"):
+        try:
+            save_completed_session(
+                client=sb_client,
+                role_id=st.session_state["role_id"],
+                mode=mode_label,
+                scorecard=scorecard,
+                cost_summary=st.session_state["cost_tracker"].summary(),
+            )
+        except Exception as exc:
+            st.warning(f"Scorecard generated, but Supabase save failed: {exc}")
 
 
 _init_state()
@@ -90,6 +154,11 @@ with st.sidebar:
         "Google AI Studio API Key",
         type="password",
         help="Get a free API key at https://aistudio.google.com/apikey",
+    )
+    is_free_tier = st.toggle(
+        "Using Google AI Studio Free Tier ($0 billed)",
+        value=True,
+        help="Shows $0.00 actual spend alongside the pay-as-you-go equivalent.",
     )
 
     st.subheader("Voice Mode & Estimated Cost")
@@ -141,14 +210,31 @@ with st.sidebar:
         help="Both are free-tier eligible on Google AI Studio. Pro gives deeper rubric grading.",
     )
 
-    if st.button("Reset Interview Session", use_container_width=True):
-        _reset_interview()
-        st.rerun()
+    with st.expander("🗄️ Supabase Answer Bank (Persistent Storage)", expanded=False):
+        default_sb_url = st.secrets.get("SUPABASE_URL", "") if hasattr(st, "secrets") else ""
+        default_sb_key = st.secrets.get("SUPABASE_KEY", "") if hasattr(st, "secrets") else ""
+        sb_url = st.text_input("Supabase URL", value=default_sb_url, placeholder="https://xxx.supabase.co")
+        sb_key = st.text_input("Supabase Anon/Service Key", value=default_sb_key, type="password")
+        sb_client = get_supabase_client(sb_url, sb_key)
+        if sb_client:
+            st.caption("Connected to Supabase.")
+        else:
+            st.caption("Optional: connect Supabase to archive roles & reuse best past answers.")
+
+    col_r1, col_r2 = st.columns(2)
+    with col_r1:
+        if st.button("Retry Same Role", use_container_width=True):
+            _reset_interview()
+            st.rerun()
+    with col_r2:
+        if st.button("Reset Role (Archive)", use_container_width=True, help="Archives current role in Supabase and clears workspace for a new JD"):
+            _reset_role(sb_client)
+            st.rerun()
 
 # --- MAIN TABS ---
 st.title("AI Voice Interview Coach")
-tab_setup, tab_interview, tab_score = st.tabs(
-    ["1. Setup & Company Research", "2. Voice Interview", "3. /10 Scorecard"]
+tab_setup, tab_interview, tab_score, tab_bank = st.tabs(
+    ["1. Setup & Company Research", "2. Voice Interview", "3. /10 Scorecard & Cost", "4. 📚 Answer Bank"]
 )
 
 # --- TAB 1: SETUP ---
@@ -190,18 +276,33 @@ with tab_setup:
         else:
             with st.spinner("Looking up live company context & building adaptive interview plan..."):
                 try:
-                    brief, sources = generate_prep_brief(
+                    st.session_state["cost_tracker"] = CostTracker()
+                    brief, sources, usage = generate_prep_brief(
                         api_key=api_key,
                         company_name=company_name,
                         job_description=job_description,
                         additional_details=additional_details,
                         resume_text=resume_text,
                     )
+                    st.session_state["cost_tracker"].add_event("Company Prep", "gemini-2.5-flash", usage)
                     st.session_state["brief"] = brief
                     st.session_state["grounding_sources"] = sources
                     st.session_state["jd"] = job_description
                     st.session_state["additional_details"] = additional_details
                     st.session_state["resume_text"] = resume_text
+
+                    if sb_client:
+                        try:
+                            st.session_state["role_id"] = upsert_active_role(
+                                client=sb_client,
+                                company_name=brief.get("company_name", company_name or "Target Company"),
+                                role_title=brief.get("role_title", "Target Role"),
+                                job_description=job_description,
+                                brief_json=brief,
+                            )
+                        except Exception as sb_exc:
+                            st.warning(f"Brief ready, but Supabase role save failed: {sb_exc}")
+
                     _reset_interview()
                     st.success("Company brief & interview plan ready! Switch to Tab 2 to start.")
                 except Exception as exc:
@@ -210,7 +311,7 @@ with tab_setup:
     if st.session_state["brief"]:
         brief = st.session_state["brief"]
         st.divider()
-        st.subheader(f"Prepared Brief: {brief.get('company_name', 'Target Company')}")
+        st.subheader(f"Prepared Brief: {brief.get('role_title', 'Role')} @ {brief.get('company_name', 'Company')}")
         st.markdown(f"**Interviewer Persona:** {brief.get('interviewer_persona')}")
         st.markdown(f"**Company Context (Web-Grounded):** {brief.get('company_context')}")
         if st.session_state["grounding_sources"]:
@@ -235,15 +336,17 @@ with tab_interview:
     elif voice_mode.startswith("Turn-Based"):
         brief = st.session_state["brief"]
         state = st.session_state["adaptive_state"]
+        running_usd = st.session_state["cost_tracker"].summary()["total_usd"]
         st.caption(
             f"Mode: Push-to-Talk | Topic: **{state['topic']}** | "
-            f"Depth: **{state['depth']}** | Questions Asked: **{state['count']}**"
+            f"Depth: **{state['depth']}** | Questions: **{state['count']}** | "
+            f"Est. Spend So Far: **${running_usd:.4f}**"
         )
 
         if not st.session_state["interview_started"]:
             if st.button("▶️ Start Voice Interview", type="primary"):
                 with st.spinner("Starting interview..."):
-                    res = run_interview_turn(
+                    res, usage = run_interview_turn(
                         api_key=api_key,
                         brief=brief,
                         job_description=st.session_state["jd"],
@@ -253,6 +356,7 @@ with tab_interview:
                         compressed_summary="",
                         is_opening=True,
                     )
+                    st.session_state["cost_tracker"].add_event("Voice Turn", "gemini-2.5-flash", usage)
                     reply = res.get("interviewer_reply", "")
                     st.session_state["turns"].append({"role": "interviewer", "text": reply})
                     st.session_state["adaptive_state"] = {
@@ -267,6 +371,20 @@ with tab_interview:
             for t in st.session_state["turns"]:
                 with st.chat_message("assistant" if t["role"] == "interviewer" else "user"):
                     st.write(t["text"])
+
+            # Zero-cost Answer Bank hint for the latest interviewer question
+            if sb_client and st.session_state["turns"] and st.session_state["turns"][-1]["role"] == "interviewer":
+                latest_q = st.session_state["turns"][-1]["text"]
+                matches = find_similar_past_answers(
+                    sb_client, latest_q, role_id=st.session_state.get("role_id"), limit=2
+                )
+                if matches:
+                    with st.expander("💡 Best Past Answer(s) for Similar Question (from Answer Bank)"):
+                        for m in matches:
+                            st.markdown(f"**Past Q:** {m.get('question')} *(Score: {m.get('answer_score')}/10)*")
+                            st.markdown(f"- **Your past answer:** {m.get('candidate_answer')}")
+                            if m.get("stronger_version"):
+                                st.markdown(f"- **Stronger rewrite:** {m.get('stronger_version')}")
 
             if st.session_state["current_audio"]:
                 st.audio(st.session_state["current_audio"], format="audio/mp3", autoplay=True)
@@ -283,14 +401,18 @@ with tab_interview:
                         else:
                             with st.spinner("Listening, modulating follow-up & generating voice..."):
                                 audio_bytes = audio_val.getvalue() if audio_val else None
-                                recent, summary = compress_history_if_needed(
+                                recent, summary, comp_usage = compress_history_if_needed(
                                     api_key=api_key,
                                     turns=st.session_state["turns"],
                                     existing_summary=st.session_state["compressed_summary"],
                                 )
+                                if comp_usage:
+                                    st.session_state["cost_tracker"].add_event(
+                                        "Context Compression", "gemini-2.5-flash-lite", comp_usage
+                                    )
                                 st.session_state["compressed_summary"] = summary
 
-                                res = run_interview_turn(
+                                res, turn_usage = run_interview_turn(
                                     api_key=api_key,
                                     brief=brief,
                                     job_description=st.session_state["jd"],
@@ -300,6 +422,9 @@ with tab_interview:
                                     compressed_summary=summary,
                                     audio_bytes=audio_bytes,
                                     user_text=text_fallback.strip() or None,
+                                )
+                                st.session_state["cost_tracker"].add_event(
+                                    "Voice Turn", "gemini-2.5-flash", turn_usage, has_audio=bool(audio_bytes)
                                 )
                                 cand_text = res.get("candidate_transcript") or text_fallback.strip()
                                 ai_reply = res.get("interviewer_reply", "")
@@ -320,40 +445,18 @@ with tab_interview:
                             f"{t['role'].upper()}: {t['text']}" for t in st.session_state["turns"]
                         )
                         with st.spinner(f"Grading interview with {grader_model}..."):
-                            st.session_state["scorecard"] = grade_interview(
-                                api_key=api_key,
-                                brief=brief,
-                                job_description=st.session_state["jd"],
-                                additional_details=st.session_state["additional_details"],
-                                resume_text=st.session_state["resume_text"],
-                                transcript_text=transcript,
-                                grader_model=grader_model,
-                            )
-                            st.session_state["interview_complete"] = True
-                        st.success("Scorecard generated! Open Tab 3 to view your /10 rating.")
+                            _finalize_and_save(sb_client, "push_to_talk", transcript, grader_model)
+                        st.success("Scorecard & cost summary ready! Open Tab 3.")
             else:
                 if st.button("📊 Generate / Refresh /10 Scorecard", type="primary"):
                     transcript = "\n".join(
                         f"{t['role'].upper()}: {t['text']}" for t in st.session_state["turns"]
                     )
                     with st.spinner(f"Grading interview with {grader_model}..."):
-                        st.session_state["scorecard"] = grade_interview(
-                            api_key=api_key,
-                            brief=brief,
-                            job_description=st.session_state["jd"],
-                            additional_details=st.session_state["additional_details"],
-                            resume_text=st.session_state["resume_text"],
-                            transcript_text=transcript,
-                            grader_model=grader_model,
-                        )
+                        _finalize_and_save(sb_client, "push_to_talk", transcript, grader_model)
                     st.success("Scorecard ready! Open Tab 3.")
     else:
-        # LIVE CONTINUOUS AUDIO MODE
         brief = st.session_state["brief"]
-        categories_text = "\n".join(
-            f"- {c.get('name')}: {c.get('what_to_look_for')}"
-            for c in brief.get("evaluation_categories", [])
-        )
         live_prompt = LIVE_SYSTEM_PROMPT_TEMPLATE.format(
             interviewer_persona=brief.get("interviewer_persona", "Senior Hiring Manager"),
             company_context=brief.get("company_context", ""),
@@ -375,29 +478,28 @@ with tab_interview:
         live_transcript = st.text_area(
             "After clicking 'Stop Call' & 'Copy Transcript' above, paste your transcript here to grade:",
             height=160,
-            placeholder="CANDIDATE: ...\nINTERVIEWER: ...",
+            placeholder="CANDIDATE: ...\nINTERVIEWER: ...\n\nESTIMATED_LIVE_COST_USD: $0.0000",
         )
         if st.button("🏁 Grade Live Interview", type="primary"):
             if not live_transcript.strip():
                 st.warning("Please paste the transcript from the live session above.")
             else:
-                with st.spinner(f"Grading interview with {grader_model}..."):
-                    st.session_state["scorecard"] = grade_interview(
-                        api_key=api_key,
-                        brief=brief,
-                        job_description=st.session_state["jd"],
-                        additional_details=st.session_state["additional_details"],
-                        resume_text=st.session_state["resume_text"],
-                        transcript_text=live_transcript,
-                        grader_model=grader_model,
+                cost_match = re.search(r"ESTIMATED_LIVE_COST_USD:\s*\$?([0-9.]+)", live_transcript)
+                if cost_match:
+                    st.session_state["cost_tracker"].add_manual_event(
+                        "Live Audio", live_model, float(cost_match.group(1))
                     )
-                st.success("Scorecard generated! Open Tab 3 to view your /10 rating.")
+                with st.spinner(f"Grading interview with {grader_model}..."):
+                    _finalize_and_save(sb_client, "live_audio", live_transcript, grader_model)
+                st.success("Scorecard & cost summary ready! Open Tab 3.")
 
-# --- TAB 3: SCORECARD ---
+# --- TAB 3: SCORECARD & COST ---
 with tab_score:
     sc = st.session_state["scorecard"]
+    cost_summary = st.session_state["cost_tracker"].summary()
+
     if not sc:
-        st.info("Finish an interview and click **End & Grade** to see your `/10` scorecard.")
+        st.info("Finish an interview and click **End & Grade** to see your `/10` scorecard and exact session cost.")
     else:
         col_a, col_b = st.columns([1, 2])
         with col_a:
@@ -406,6 +508,24 @@ with tab_score:
         with col_b:
             st.markdown("**Executive Summary**")
             st.write(sc.get("executive_summary", ""))
+
+        st.divider()
+        st.subheader("💰 Exact Session Cost Breakdown (USD)")
+        total_usd = cost_summary["total_usd"]
+        actual_billed = 0.0 if is_free_tier else total_usd
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Actual Billed", f"${actual_billed:.4f}", "Free Tier" if is_free_tier else "Paid Tier")
+        m2.metric("Pay-as-you-go Equivalent", f"${total_usd:.4f}")
+        m3.metric(
+            "Total Tokens",
+            f"{cost_summary['total_input_tokens'] + cost_summary['total_audio_tokens'] + cost_summary['total_output_tokens']:,}",
+        )
+        if cost_summary["by_stage"]:
+            stage_rows = [
+                {"Stage": stage, "Pay-as-you-go Cost (USD)": f"${amt:.5f}"}
+                for stage, amt in cost_summary["by_stage"].items()
+            ]
+            st.table(stage_rows)
 
         st.divider()
         st.subheader("Category-Wise Scores (/10)")
@@ -426,18 +546,55 @@ with tab_score:
             for imp in sc.get("areas_for_improvement", []):
                 st.markdown(f"- {imp}")
 
-        if sc.get("rewritten_answers"):
+        if sc.get("qa_evaluations"):
             st.divider()
-            st.subheader("How to Upgrade Your Weakest Answers")
-            for rw in sc["rewritten_answers"]:
-                with st.expander(f"Question: {rw.get('question')}"):
-                    st.markdown(f"**What was missing:** {rw.get('what_was_missing')}")
-                    st.markdown(f"**Stronger spoken version:** {rw.get('stronger_version')}")
+            st.subheader("Per-Question Breakdown & Stronger Answers (Saved to Answer Bank)")
+            for qa in sc["qa_evaluations"]:
+                with st.expander(f"[{qa.get('topic', 'Topic')}] {qa.get('question')} — {qa.get('score', '-')}/10"):
+                    st.markdown(f"**Your answer:** {qa.get('candidate_answer')}")
+                    st.markdown(f"**What was missing:** {qa.get('what_was_missing')}")
+                    st.markdown(f"**Stronger spoken version:** {qa.get('stronger_version')}")
 
-        md_report = _scorecard_to_markdown(sc, st.session_state["brief"] or {})
+        md_report = _scorecard_to_markdown(sc, st.session_state["brief"] or {}, cost_summary, is_free_tier)
         st.download_button(
             "⬇️ Download Scorecard (.md)",
             data=md_report,
             file_name="interview_scorecard.md",
             mime="text/markdown",
         )
+
+# --- TAB 4: ANSWER BANK ---
+with tab_bank:
+    st.subheader("📚 Reusable Answer Bank (Active & Archived Roles)")
+    if not sb_client:
+        st.info("Connect your free **Supabase** project in the sidebar (and run `supabase_schema.sql` once) to store and reuse your best past answers.")
+    else:
+        try:
+            roles = list_roles(sb_client)
+            role_options = {"All Roles (Active + Archived)": None}
+            for r in roles:
+                status = "Active" if r.get("is_active") else "Archived"
+                label = f"{r.get('role_title')} @ {r.get('company_name')} [{status}]"
+                role_options[label] = r["id"]
+
+            f1, f2 = st.columns([2, 2])
+            with f1:
+                selected_label = st.selectbox("Filter by Role", list(role_options.keys()))
+            with f2:
+                search_q = st.text_input("Search questions, topics, or keywords", placeholder="e.g., pricing, retention, conflict...")
+
+            rows = fetch_qa_bank(sb_client, role_id=role_options[selected_label], search_query=search_q)
+            if not rows:
+                st.caption("No saved Q&A responses match this filter yet. Complete an interview to populate your Answer Bank!")
+            else:
+                for row in rows:
+                    role_meta = row.get("interview_roles") or {}
+                    role_tag = f"{role_meta.get('role_title', 'Role')} @ {role_meta.get('company_name', 'Company')}"
+                    with st.expander(f"⭐ {row.get('answer_score', '-')}/10 | [{row.get('topic', 'General')}] {row.get('question')} ({role_tag})"):
+                        st.markdown(f"**Your Answer:** {row.get('candidate_answer')}")
+                        if row.get("what_was_missing"):
+                            st.markdown(f"**Critique:** {row.get('what_was_missing')}")
+                        if row.get("stronger_version"):
+                            st.markdown(f"**Stronger Reusable Version:** {row.get('stronger_version')}")
+        except Exception as exc:
+            st.error(f"Could not load Answer Bank from Supabase: {exc}")

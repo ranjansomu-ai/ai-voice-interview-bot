@@ -17,6 +17,7 @@ Inputs:
 Produce a concise, structured JSON object (and ONLY valid JSON) with these keys:
 {{
   "company_name": "Identified company name",
+  "role_title": "Identified job title",
   "company_context": "3-4 sentences summarizing the company's business model, products, market position, and recent strategic priorities/news from web search.",
   "interviewer_persona": "Role title and tone of the ideal interviewer (e.g., 'Director of Growth at Acme Corp — analytical, direct, focused on unit economics')",
   "evaluation_categories": [
@@ -96,7 +97,7 @@ Probes: {probes_text}
 RULES:
 - Speak naturally and concisely (2-3 sentences per turn). Never use markdown or bullet lists.
 - Modulate your tone and follow-ups dynamically: probe deeper when answers lack metrics or specifics; escalate to harder trade-offs when answers are strong.
-- Cover the interview plan in one cohesive round (around 6-8 exchanges), then thank the candidate and let them know they can click End & Grade to receive their scorecard.
+- Cover the interview plan in one cohesive round (around 6-8 exchanges), then thank the candidate and let them know they can click Stop Call & Copy Transcript to receive their scorecard.
 - Start immediately by greeting the candidate and asking your opening question.
 """
 
@@ -146,10 +147,13 @@ Return ONLY valid JSON matching this exact schema:
   "areas_for_improvement": [
     "3-4 concrete, actionable areas for improvement tied to moments in the transcript"
   ],
-  "rewritten_answers": [
+  "qa_evaluations": [
     {{
-      "question": "A question where the candidate's answer was weak or could be much stronger",
-      "what_was_missing": "1 sentence on what lacked",
+      "topic": "Short topic label",
+      "question": "The interviewer question asked",
+      "candidate_answer": "Summary or verbatim quote of what the candidate answered",
+      "score": <float 0.0 to 10.0>,
+      "what_was_missing": "1 sentence on what was missing or weak (or 'Strong answer' if >=8.5)",
       "stronger_version": "A concise, high-impact 3-4 sentence spoken-style answer using the candidate's real resume background"
     }}
   ]

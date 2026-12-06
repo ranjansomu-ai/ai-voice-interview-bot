@@ -1,4 +1,4 @@
-"""Self-contained HTML/JS Gemini Live API continuous voice component for Streamlit."""
+"""Self-contained HTML/JS Gemini Live API continuous voice component with live cost tracking."""
 
 import json
 
@@ -6,7 +6,7 @@ import json
 def build_live_voice_html(
     api_key: str,
     system_prompt: str,
-    model_name: str = "models/gemini-2.5-flash-native-audio-preview-12-2025",
+    model_name: str = "models/gemini-3.8-live",
     voice_name: str = "Puck",
 ) -> str:
     """Return an HTML/JS widget that streams mic audio to Gemini Live API over WebSocket."""
@@ -58,6 +58,14 @@ def build_live_voice_html(
     color: #9ca3af;
     margin-left: auto;
   }}
+  .cost-badge {{
+    font-size: 12px;
+    background: #1f2937;
+    color: #fde68a;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid #374151;
+  }}
   .transcript {{
     height: 290px;
     overflow-y: auto;
@@ -80,6 +88,7 @@ def build_live_voice_html(
     <button id="startBtn">Start Live Audio</button>
     <button id="stopBtn" disabled>Stop Call</button>
     <button id="copyBtn">Copy Transcript</button>
+    <span class="cost-badge" id="costBadge">Est. Cost: $0.0000</span>
     <span class="status" id="status">Idle — click Start Live Audio</span>
   </div>
   <div class="transcript" id="transcript">
@@ -101,11 +110,13 @@ let playCtx = null;
 let nextPlayTime = 0;
 let activeSources = [];
 const transcriptLines = [];
+let totalLiveCostUsd = 0.0;
 
 const startBtn = document.getElementById("startBtn");
 const stopBtn = document.getElementById("stopBtn");
 const copyBtn = document.getElementById("copyBtn");
 const statusEl = document.getElementById("status");
+const costBadge = document.getElementById("costBadge");
 const transcriptEl = document.getElementById("transcript");
 
 function addLine(role, text) {{
@@ -118,6 +129,26 @@ function addLine(role, text) {{
   if (role === "Interviewer" || role === "Candidate") {{
     transcriptLines.push(role.toUpperCase() + ": " + text.trim());
   }}
+}}
+
+function accumulateUsage(u) {{
+  if (!u) return;
+  let audioIn = 0, textIn = 0, audioOut = 0, textOut = 0;
+  (u.promptTokensDetails || []).forEach(d => {{
+    if ((d.modality || "").toUpperCase().includes("AUDIO")) audioIn += (d.tokenCount || 0);
+    else textIn += (d.tokenCount || 0);
+  }});
+  (u.responseTokensDetails || []).forEach(d => {{
+    if ((d.modality || "").toUpperCase().includes("AUDIO")) audioOut += (d.tokenCount || 0);
+    else textOut += (d.tokenCount || 0);
+  }});
+  if (!audioIn && !textIn && u.promptTokenCount) textIn = u.promptTokenCount;
+  if (!audioOut && !textOut && u.responseTokenCount) audioOut = u.responseTokenCount;
+
+  // Gemini 3.8 Live published rates: $3/1M audio in, $0.75/1M text in, $12/1M audio out, $4.50/1M text out
+  const turnCost = (audioIn / 1e6) * 3.0 + (textIn / 1e6) * 0.75 + (audioOut / 1e6) * 12.0 + (textOut / 1e6) * 4.50;
+  totalLiveCostUsd += turnCost;
+  costBadge.textContent = "Est. Cost: $" + totalLiveCostUsd.toFixed(4);
 }}
 
 function floatTo16BitPCM(float32Array) {{
@@ -179,6 +210,8 @@ startBtn.onclick = async () => {{
   try {{
     statusEl.textContent = "Connecting to Gemini Live...";
     startBtn.disabled = true;
+    totalLiveCostUsd = 0.0;
+    costBadge.textContent = "Est. Cost: $0.0000";
     const url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=" + encodeURIComponent(API_KEY);
     ws = new WebSocket(url);
 
@@ -229,6 +262,10 @@ startBtn.onclick = async () => {{
       let raw = event.data;
       if (raw instanceof Blob) raw = await raw.text();
       const data = JSON.parse(raw);
+
+      if (data.usageMetadata) {{
+        accumulateUsage(data.usageMetadata);
+      }}
 
       if (data.serverContent) {{
         const sc = data.serverContent;
@@ -285,13 +322,13 @@ stopBtn.onclick = () => {{
 }};
 
 copyBtn.onclick = async () => {{
-  const text = transcriptLines.join("\\n");
-  if (!text) {{
+  const text = transcriptLines.join("\\n") + "\\n\\nESTIMATED_LIVE_COST_USD: $" + totalLiveCostUsd.toFixed(4);
+  if (!transcriptLines.length) {{
     statusEl.textContent = "No transcript recorded yet";
     return;
   }}
   await navigator.clipboard.writeText(text);
-  statusEl.textContent = "Transcript copied! Paste it below to generate your /10 scorecard.";
+  statusEl.textContent = "Transcript & cost copied! Paste below to generate your /10 scorecard.";
 }};
 </script>
 </body>
