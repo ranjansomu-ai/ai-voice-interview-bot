@@ -5,6 +5,24 @@ from typing import Any, Dict, List
 
 # Published per-1M-token USD rates (2026)
 MODEL_PRICING_USD = {
+    "gemini-3.5-flash-lite": {
+        "text_input": 0.25,
+        "audio_input": 0.50,
+        "cached_input": 0.025,
+        "output": 1.50,
+    },
+    "gemini-3.8-flash": {
+        "text_input": 0.75,
+        "audio_input": 1.50,
+        "cached_input": 0.075,
+        "output": 3.75,
+    },
+    "gemini-3.1-pro": {
+        "text_input": 2.00,
+        "audio_input": 2.00,
+        "cached_input": 0.20,
+        "output": 12.00,
+    },
     "gemini-2.5-flash": {
         "text_input": 0.30,
         "audio_input": 1.00,
@@ -37,7 +55,7 @@ def _get_rates(model_name: str) -> Dict[str, float]:
     for key, rates in MODEL_PRICING_USD.items():
         if key in clean:
             return rates
-    return MODEL_PRICING_USD["gemini-2.5-flash"]
+    return MODEL_PRICING_USD["gemini-3.5-flash-lite"]
 
 
 def compute_usage_cost(model_name: str, usage_metadata: Any, has_audio_input: bool = False) -> Dict[str, Any]:

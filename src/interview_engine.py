@@ -61,7 +61,7 @@ def generate_prep_brief(
     job_description: str,
     additional_details: str,
     resume_text: str,
-    model: str = "gemini-2.5-flash",
+    model: str = "gemini-3.5-flash-lite",
 ) -> Tuple[Dict[str, Any], List[str], Any]:
     """Run Pass 1: Web-grounded company research + interviewer persona & rubric."""
     client = genai.Client(api_key=api_key)
@@ -101,7 +101,7 @@ def compress_history_if_needed(
     api_key: str,
     turns: List[Dict[str, str]],
     existing_summary: str,
-    model: str = "gemini-2.5-flash-lite",
+    model: str = "gemini-3.5-flash-lite",
 ) -> Tuple[List[Dict[str, str]], str, Any]:
     """Sliding context window: summarize turns older than the most recent 4 exchanges."""
     if len(turns) <= 8:
@@ -136,7 +136,7 @@ def run_interview_turn(
     audio_mime: str = "audio/wav",
     user_text: Optional[str] = None,
     is_opening: bool = False,
-    model: str = "gemini-2.5-flash",
+    model: str = "gemini-3.5-flash-lite",
 ) -> Tuple[Dict[str, Any], Any]:
     """Run one adaptive interviewer turn (accepts native audio bytes or text)."""
     client = genai.Client(api_key=api_key)
@@ -222,7 +222,7 @@ def grade_interview(
     additional_details: str,
     resume_text: str,
     transcript_text: str,
-    grader_model: str = "gemini-2.5-pro",
+    grader_model: str = "gemini-3.5-flash-lite",
 ) -> Tuple[Dict[str, Any], Any]:
     """Run Pass 2: Final /10 overall, category-wise, and per-Q&A evaluation."""
     client = genai.Client(api_key=api_key)
