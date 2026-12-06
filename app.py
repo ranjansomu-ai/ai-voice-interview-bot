@@ -175,7 +175,7 @@ with st.sidebar:
             "**Estimated Cost:**\n"
             "- **Free Tier:** `$0` (rate-limited)\n"
             "- **Pay-as-you-go:** `~$0.01 – $0.02` per 20-min interview\n\n"
-            "Uses native Gemini 2.5 Flash audio input + free `edge-tts` neural voice."
+            "Uses native Gemini 3.5 Flash-Lite audio input + free `edge-tts` neural voice."
         )
         tts_voice = st.selectbox(
             "Interviewer Voice (edge-tts)",
@@ -206,7 +206,7 @@ with st.sidebar:
 
     grader_model = st.selectbox(
         "Final Grader Model (runs once at end)",
-        ["gemini-2.5-pro", "gemini-2.5-flash"],
+        ["gemini-2.5-pro", "gemini-3.5-flash-lite"],
         help="Both are free-tier eligible on Google AI Studio. Pro gives deeper rubric grading.",
     )
 
@@ -284,7 +284,7 @@ with tab_setup:
                         additional_details=additional_details,
                         resume_text=resume_text,
                     )
-                    st.session_state["cost_tracker"].add_event("Company Prep", "gemini-2.5-flash", usage)
+                    st.session_state["cost_tracker"].add_event("Company Prep", "gemini-3.5-flash-lite", usage)
                     st.session_state["brief"] = brief
                     st.session_state["grounding_sources"] = sources
                     st.session_state["jd"] = job_description
@@ -356,7 +356,7 @@ with tab_interview:
                         compressed_summary="",
                         is_opening=True,
                     )
-                    st.session_state["cost_tracker"].add_event("Voice Turn", "gemini-2.5-flash", usage)
+                    st.session_state["cost_tracker"].add_event("Voice Turn", "gemini-3.5-flash-lite", usage)
                     reply = res.get("interviewer_reply", "")
                     st.session_state["turns"].append({"role": "interviewer", "text": reply})
                     st.session_state["adaptive_state"] = {
@@ -408,7 +408,7 @@ with tab_interview:
                                 )
                                 if comp_usage:
                                     st.session_state["cost_tracker"].add_event(
-                                        "Context Compression", "gemini-2.5-flash-lite", comp_usage
+                                        "Context Compression", "gemini-3.5-flash-lite", comp_usage
                                     )
                                 st.session_state["compressed_summary"] = summary
 
@@ -424,7 +424,7 @@ with tab_interview:
                                     user_text=text_fallback.strip() or None,
                                 )
                                 st.session_state["cost_tracker"].add_event(
-                                    "Voice Turn", "gemini-2.5-flash", turn_usage, has_audio=bool(audio_bytes)
+                                    "Voice Turn", "gemini-3.5-flash-lite", turn_usage, has_audio=bool(audio_bytes)
                                 )
                                 cand_text = res.get("candidate_transcript") or text_fallback.strip()
                                 ai_reply = res.get("interviewer_reply", "")
